@@ -7,6 +7,7 @@ Detektor mendeteksi perubahan aktivitas akustik, bukan mengidentifikasi orang at
 
 ## File
 
+- [Kode program untuk lampiran Word](docs/Kode%20Program%20ESP32%20Acoustic%20Intruder.docx).
 - `esp32-acoustic-intruder.ino`: setup hardware, ADC continuous, task sampling, state sistem, SD, alarm, Blynk.
 - `Config.h`: pin dan parameter deteksi.
 - `Detector.h`: penghilangan bias DC, energi, window STA/LTA berurutan, kalibrasi histogram.
@@ -34,7 +35,7 @@ Pin D34 / ADC1 memungkinkan sampling mikrofon bersamaan dengan Wi-Fi.
 1. Pilih Boards Manager: **esp32 by Espressif Systems 3.3.11** (versi yang ditemukan terpasang di komputer ini).
 2. Board: **ESP32 Dev Module**, bukan ESP32-S3/C3. Pilih port ESP32.
 3. Buka `esp32-acoustic-intruder.ino` dari folder ini; file `.h` harus tetap berada di folder yang sama.
-4. Untuk uji awal biarkan `ENABLE_BLYNK 0`. Tidak perlu library eksternal; SPI, SD, WiFi dan ADC tersedia pada core.
+4. Untuk uji awal tanpa cloud, atur `ENABLE_BLYNK 0` di Config.h. Tidak perlu library eksternal; SPI, SD, WiFi dan ADC tersedia pada core.
 5. Siapkan kartu SD FAT32. Jika perlu format, cadangkan isi kartu dahulu; program tidak memformat kartu.
 6. Upload. Bila berhenti di Connecting, tahan BOOT hingga proses penulisan mulai, kemudian lepaskan.
 7. Serial Monitor **115200 baud**.
@@ -47,6 +48,9 @@ Pin D34 / ADC1 memungkinkan sampling mikrofon bersamaan dengan Wi-Fi.
 - LED hijau berkedip selama kalibrasi/fault; hijau mati saat READY tetapi disarmed; hijau menyala saat armed. Status fault harus dibaca di Serial.
 - Tunggu `READY`, lalu kirim karakter **a** di Serial Monitor untuk mengaktifkan monitoring.
 - **d**: disarm dan matikan alarm.
+- **l** (huruf L kecil): baca `/events.csv` di Serial Monitor, hanya saat READY dan disarmed.
+- **s**: inisialisasi ulang SD saat disarmed, tanpa reset ESP32 atau kalibrasi ulang.
+- **e**: eject SD secara software saat disarmed dan pembacaan log sudah selesai.
 - **c**: disarm dan ulangi kalibrasi 100 detik.
 - **t**: tes LED merah + buzzer 1.5 detik, hanya setelah READY; tidak membuat event intruder.
 - Coba suara kunci, langkah, percakapan atau pintu. Catat deteksi dan false alarm sebenarnya; jangan menganggap hasil paper otomatis berlaku.
@@ -74,6 +78,15 @@ Pin D34 / ADC1 memungkinkan sampling mikrofon bersamaan dengan Wi-Fi.
 Data boot berikutnya ditambahkan pada file yang sama; uptime kembali nol saat reset.
 Bukan timestamp kalender, bukan WAV/audio mentah. Kegagalan SD dilaporkan; deteksi tetap berjalan tanpa log SD.
 
+Untuk memindahkan kartu ke card reader tanpa reset ESP32: matikan Monitoring,
+tunggu `DISARMED`, kirim **e**, dan tunggu `SD EJECT` sebelum mengeluarkan kartu.
+Setelah selesai di laptop, eject drive kartu melalui Windows dan pasang kembali
+ke modul. Kirim **s** lalu pastikan `SD OK`, atau aktifkan Monitoring: peralihan
+OFF ke ON otomatis mencoba inisialisasi ulang sebelum mencatat `ARM`.
+Inisialisasi memakai append dan mempertahankan log lama. Nilai kalibrasi tidak
+direset. Jika SD gagal, deteksi lokal tetap berjalan tetapi kejadian tidak tercatat
+ke SD; selalu periksa pesan `SD OK` saat membutuhkan data pengujian.
+
 ## Blynk (setelah uji offline)
 
 1. Install library **Blynk** melalui Library Manager.
@@ -89,13 +102,34 @@ Bukan timestamp kalender, bukan WAV/audio mentah. Kegagalan SD dilaporkan; detek
 | V2 | Integer 0..255, LED | Alarm sedang aktif |
 | V3 | Double 0..100 | Rasio STA/LTA |
 | V4 | Double 0..32 | Eta hasil kalibrasi |
+| V5 | Integer 0..1, Button mode Push | Kalibrasi ulang, otomatis disarm terlebih dahulu |
+| V6 | Integer 0..1, Button mode Push | Tes bunyi alarm lokal saat READY; tidak mengirim event intruder |
+| V7 | String, Labeled Value / Value Display | SETTLING, CALIBRATING, READY DISARMED, MONITORING, ALARM, atau FAULT |
+| V8 | Integer 0..100, Gauge / Labeled Value, unit % | Progres kalibrasi; 100 berarti selesai, bukan jaminan tidak FAULT kemudian |
+| V9 | Integer 0..255, LED | Kartu SD sudah diinisialisasi tanpa kegagalan penulisan yang diketahui |
 
 6. Buat event code **intruder_detected**, aktifkan notifikasi push dan penerimanya di Blynk.
 7. Saat tersambung/reconnect, switch V0 mengikuti state board; tidak otomatis armed dari nilai lama cloud.
 
 Notifikasi hanya dikirim jika Blynk terhubung saat event terjadi. Event offline tetap dicatat ke SD jika SD berfungsi, tetapi tidak dikirim ulang.
-Blynk membatasi event per hari; cooldown 30 detik tidak menjamin tidak mencapai kuota. Gunakan mode offline saat banyak tes.
+Batas minimal antar-deteksi adalah 5 detik, dihitung sejak deteksi terakhir. Alarm berlangsung 1,5 detik, diikuti pengabaian suara buzzer dan gema selama 2 detik.
+Blynk membatasi event per hari; cooldown 5 detik tidak menjamin tidak mencapai kuota. Gunakan mode offline saat banyak tes.
 Kalibrasi dan alarm lokal tetap berfungsi tanpa Wi-Fi. Jangan membagikan Secrets.h.
+
+### Demonstrasi dengan HP
+
+Upload firmware yang diperbarui satu kali, lalu tambahkan V5 sampai V9 pada template dan dashboard mobile. Tombol V5 dan V6 harus **Push**, bukan Switch. Jangan aktifkan sinkronisasi nilai lama untuk tombol aksi. Firmware mengosongkan kedua tombol saat reconnect.
+
+1. Pastikan ESP32 Online di Blynk dan HP memiliki internet. Jaringan HP tidak harus sama dengan ESP32 karena kontrol melewati cloud.
+2. Saat startup perangkat otomatis settling lalu kalibrasi 100 detik. Diamkan lingkungan; tunggu V7 menunjukkan READY DISARMED dan V8 mencapai 100. Jangan memperpendek kalibrasi hanya untuk video; bagian menunggu boleh dipotong saat penyuntingan.
+3. Untuk mengulang setelah READY atau FAULT, tekan Kalibrasi ulang (V5). Monitoring dan alarm otomatis OFF. Tekanan ulang selama kalibrasi diabaikan agar proses tidak terus dimulai dari nol. Setelah selesai, Monitoring tetap OFF sampai dinyalakan secara manual.
+4. Saat READY, tekan Tes alarm (V6). Buzzer dan LED alarm diuji selama 1,5 detik. Tes ini dicatat sebagai TEST_ALARM bila SD tersedia, tanpa notifikasi deteksi.
+5. Nyalakan Monitoring (V0), buat tepukan untuk demonstrasi perubahan aktivitas akustik, lalu tunjukkan alarm dan notifikasi intruder yang diterima. Jarak minimal antar-deteksi adalah 5 detik. Penerimaan notifikasi juga mengikuti batas dan pengaturan Blynk.
+6. Matikan Monitoring; tepukan berikutnya tidak memicu alarm. SD mencatat kejadian saat kartu tersedia. V9 bukan sensor fisik keberadaan kartu dan tidak membuktikan kartu yang dicabut masih terpasang.
+
+Susunan dashboard yang disarankan: V7 dan V8 di atas, V0/V5/V6 di tengah, indikator V1/V2/V9 di bawah, serta V3/V4 untuk rasio dan ambang. Gunakan label yang jelas: Monitoring, Kalibrasi ulang, Tes alarm, Sistem siap, Alarm, SD siap.
+
+Untuk rekaman tanpa laptop atau sentuhan board, siapkan daya USB yang stabil dan internet ESP32 terlebih dahulu. Bila hotspot laptop dimatikan atau laptop tidur, kontrol Blynk akan terputus. Status dashboard harus diperiksa bersama indikator Online karena nilai cloud bisa tertinggal saat board offline.
 
 ## Validasi sebelum dipakai sebagai hasil tubes
 

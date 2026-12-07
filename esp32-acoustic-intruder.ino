@@ -1,5 +1,8 @@
 // Arduino IDE: ESP32 Dev Module, esp32 by Espressif Systems 3.3.11.
 #include "Config.h"
+#if ENABLE_BLYNK
+#define BLYNK_PRINT Serial
+#endif
 #include <Arduino.h>
 #include <SPI.h>
 #include <SD.h>
@@ -25,10 +28,21 @@ std::atomic<int> state{SETTLING};
 std::atomic<bool> armed{false}, recalibrate{false};
 std::atomic<uint32_t> muteUntil{0}, lostMessages{0};
 std::atomic<float> eta{0};
+std::atomic<uint32_t> calibrationPercent{0};
 std::atomic<uint32_t> diagnosticMin{0}, diagnosticMax{0}, diagnosticMean{0};
 bool sdOK = false, alarmActive = false;
+bool buzzerReady = false, buzzerOutputOn = false;
+bool acquisitionReady = false;
+File logReader;
+uint32_t logBytesRemaining = 0;
 uint32_t alarmStarted = 0, lastReconnect = 0;
 float latestRatio = 0;
+void setBuzzerOutput(bool on) {
+  if (!buzzerReady || on == buzzerOutputOn) return;
+  // PWM 50% menghasilkan nada. HIGH tetap mematikan modul pemicu LOW.
+  ledcWrite(PIN_BUZZER, on ? 128 : 255);
+  buzzerOutputOn = on;
+}
 const char *stateName(int s) {
   switch(s) {
     case SETTLING: return "SETTLING";
@@ -42,6 +56,48 @@ void sendMessage(uint8_t type, float ratio, uint32_t progress, uint32_t clips) {
             diagnosticMin.load(), diagnosticMax.load(), diagnosticMean.load()};
   if (xQueueSend(messages, &m, 0) != pdTRUE) ++lostMessages;
 }
+bool initSD() {
+  if (armed.load() || alarmActive || logReader) {
+    Serial.println("SD: kirim d dan tunggu pembacaan log selesai sebelum inisialisasi ulang.");
+    return false;
+  }
+  sdOK = false;
+  SD.end();
+  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  if (!SD.begin(PIN_SD_CS, SPI, 4000000)) {
+    Serial.println("SD GAGAL: kartu belum siap, pencatatan SD tidak tersedia");
+    return false;
+  }
+  // APPEND mempertahankan log lama. Header hanya dibuat untuk file kosong.
+  File f = SD.open("/events.csv", FILE_APPEND);
+  if (!f) {
+    Serial.println("SD: gagal membuka events.csv saat inisialisasi");
+    SD.end();
+    return false;
+  }
+  bool headerOK = true;
+  if (f.size() == 0) {
+    headerOK = f.println("uptime_ms,event,state,armed,ratio,threshold") > 0;
+  }
+  f.close();
+  if (!headerOK) {
+    Serial.println("SD: gagal menulis header events.csv");
+    SD.end();
+    return false;
+  }
+  sdOK = true;
+  Serial.println("SD OK: kartu siap, log lama dipertahankan");
+  return true;
+}
+void ejectSD() {
+  if (armed.load() || alarmActive || logReader) {
+    Serial.println("SD: kirim d dan tunggu pembacaan log selesai sebelum eject.");
+    return;
+  }
+  SD.end();
+  sdOK = false;
+  Serial.println("SD EJECT: akses kartu dihentikan. Setelah dipasang kembali, kirim s atau aktifkan Monitoring.");
+}
 void logSD(const char *event, float ratio) {
   if (!sdOK) return;
   File f = SD.open("/events.csv", FILE_APPEND);
@@ -52,23 +108,145 @@ void logSD(const char *event, float ratio) {
   f.close();
   if (!written) { sdOK = false; Serial.println("SD: gagal tulis"); }
 }
+void startLogRead() {
+  if (logReader) {
+    Serial.println("Pembacaan log masih berjalan.");
+    return;
+  }
+  if (!sdOK) {
+    Serial.println("Log tidak tersedia: SD belum siap. Periksa pesan SD saat boot.");
+    return;
+  }
+  if (state.load() != READY || armed.load() || alarmActive) {
+    Serial.println("Tunggu READY, kirim d untuk disarm, lalu kirim l untuk membaca log.");
+    return;
+  }
+  logReader = SD.open("/events.csv", FILE_READ);
+  if (!logReader) {
+    Serial.println("Gagal membaca /events.csv.");
+    return;
+  }
+  // Batasi pada isi saat dibuka; log tidak dihapus atau diubah.
+  logBytesRemaining = logReader.size();
+  Serial.println("\n=== MULAI /events.csv ===");
+}
+void serviceLogRead() {
+  if (!logReader) return;
+  if (logBytesRemaining == 0) {
+    logReader.close();
+    Serial.println("\n=== SELESAI /events.csv ===");
+    return;
+  }
+  // Kirim sedikit per loop agar antrean sampling tetap diproses.
+  const int space = Serial.availableForWrite();
+  if (space <= 0) return;
+  uint8_t buffer[64];
+  size_t count = sizeof(buffer);
+  if (count > size_t(space)) count = size_t(space);
+  if (count > logBytesRemaining) count = logBytesRemaining;
+  const int readCount = logReader.read(buffer, count);
+  if (readCount <= 0) {
+    logReader.close();
+    logBytesRemaining = 0;
+    Serial.println("\nPembacaan log berhenti sebelum akhir file.");
+    return;
+  }
+  Serial.write(buffer, size_t(readCount));
+  logBytesRemaining -= uint32_t(readCount);
+}
 void setArmed(bool enabled) {
-  if (enabled && state.load() != READY) {
+  if (enabled && logReader) {
+    Serial.println("Tunggu pembacaan log selesai sebelum arm.");
+    return;
+  }
+  if (enabled && (state.load() != READY || recalibrate.load())) {
     Serial.println("Belum READY. Tunggu kalibrasi / tekan c jika FAULT.");
     return;
   }
+  if (enabled && !armed.load()) {
+    // Coba kartu yang baru dipasang kembali sebelum mencatat ARM.
+    // Deteksi lokal tetap dapat berjalan jika kartu tidak tersedia.
+    initSD();
+  }
   armed = enabled;
   if (!enabled) {
-    digitalWrite(PIN_BUZZER, HIGH);
+    setBuzzerOutput(false);
     digitalWrite(PIN_LED_RED, LOW);
     alarmActive = false;
   }
   Serial.println(enabled ? "ARMED: monitoring aktif" : "DISARMED");
   logSD(enabled ? "ARM" : "DISARM", latestRatio);
 }
+void requestCalibration() {
+  if (!acquisitionReady || logReader || recalibrate.load()) {
+    Serial.println("Kalibrasi ditolak: task ADC belum siap, log sedang dibaca, atau permintaan masih diproses.");
+    return;
+  }
+  if (state.load() == SETTLING || state.load() == CALIBRATING) {
+    Serial.println("Kalibrasi masih berjalan. Tunggu sampai selesai.");
+    return;
+  }
+  setArmed(false);
+  calibrationPercent = 0;
+  // Blokir arm dan tes alarm segera, sebelum task ADC memproses permintaan.
+  state = SETTLING;
+  recalibrate = true;
+  Serial.println("Kalibrasi ulang diminta. Diamkan ruangan sampai READY.");
+}
+void beginAlarm();
+void requestAlarmTest() {
+  if (state.load() != READY || recalibrate.load() || alarmActive) {
+    Serial.println("Tes alarm ditolak: tunggu READY dan alarm sebelumnya selesai.");
+    return;
+  }
+  beginAlarm();
+  logSD("TEST_ALARM", latestRatio);
+  Serial.println("Tes alarm lokal: bukan event deteksi, tidak mengirim notifikasi intruder.");
+}
 #if ENABLE_BLYNK
-BLYNK_WRITE(V0) { setArmed(param.asInt() != 0); Blynk.virtualWrite(V0, armed.load()); }
-BLYNK_CONNECTED() { Blynk.virtualWrite(V0, armed.load()); }
+void publishDashboard(bool force) {
+  if (!Blynk.connected()) return;
+  static int sentArm = -1, sentReady = -1, sentAlarm = -1;
+  static int sentProgress = -1, sentSD = -1;
+  static String sentStatus;
+  const int currentState = state.load();
+  const int armValue = armed.load() ? 1 : 0;
+  const int readyValue = currentState == READY ? 255 : 0;
+  const int alarmValue = alarmActive ? 255 : 0;
+  const int progress = calibrationPercent.load();
+  const int sdValue = sdOK ? 255 : 0;
+  const String status = currentState == READY
+      ? (alarmActive ? "ALARM" : (armValue ? "MONITORING" : "READY DISARMED"))
+      : stateName(currentState);
+  if (force || sentArm != armValue) { Blynk.virtualWrite(V0, armValue); sentArm = armValue; }
+  if (force || sentReady != readyValue) { Blynk.virtualWrite(V1, readyValue); sentReady = readyValue; }
+  if (force || sentAlarm != alarmValue) { Blynk.virtualWrite(V2, alarmValue); sentAlarm = alarmValue; }
+  if (force || sentStatus != status) { Blynk.virtualWrite(V7, status); sentStatus = status; }
+  if (force || sentProgress != progress) { Blynk.virtualWrite(V8, progress); sentProgress = progress; }
+  if (force || sentSD != sdValue) { Blynk.virtualWrite(V9, sdValue); sentSD = sdValue; }
+}
+BLYNK_WRITE(V0) {
+  Serial.printf("BLYNK RX: Monitoring V0=%d\n", param.asInt());
+  setArmed(param.asInt() != 0);
+  Blynk.virtualWrite(V0, armed.load());
+}
+BLYNK_WRITE(V5) {
+  if (param.asInt() == 1) requestCalibration();
+  Blynk.virtualWrite(V5, 0);
+}
+BLYNK_WRITE(V6) {
+  if (param.asInt() == 1) requestAlarmTest();
+  Blynk.virtualWrite(V6, 0);
+}
+BLYNK_CONNECTED() {
+  Serial.println("BLYNK: terhubung ke cloud");
+  // Tombol aksi tidak di-sync dari nilai lama cloud setelah reconnect.
+  Blynk.virtualWrite(V5, 0);
+  Blynk.virtualWrite(V6, 0);
+  publishDashboard(true);
+  Blynk.virtualWrite(V3, latestRatio);
+  Blynk.virtualWrite(V4, eta.load());
+}
 #endif
 
 bool startADC() {
@@ -109,6 +287,7 @@ void acquisitionTask(void *) {
       if (adc_continuous_start(adcHandle) != ESP_OK) state = FAULT;
       else state = SETTLING;
       armed = false; samples = telemetrySamples = clips = 0;
+      calibrationPercent = 0;
       detector.reset(); calibration.reset();
       eta = 0; hasDetected = false; wasMuted = false;
       observedRatio = 0;
@@ -156,12 +335,15 @@ void acquisitionTask(void *) {
       if (state.load() == SETTLING && samples >= SAMPLE_HZ) {
         state = CALIBRATING; samples = 0; detector.reset();
       } else if (state.load() == CALIBRATING) {
+        calibrationPercent = (samples * 100UL) / (SAMPLE_HZ * CALIBRATION_SECONDS);
         if (decision) calibration.add(ratio);
         if (samples >= SAMPLE_HZ * CALIBRATION_SECONDS) {
           if (!calibration.valid()) {
+            calibrationPercent = 0;
             state = FAULT; sendMessage(ADC_FAILED, 0, 100, clips);
           } else {
             eta = calibration.threshold(); state = READY;
+            calibrationPercent = 100;
             detector.reset(); sendMessage(CALIBRATED, 0, 100, clips);
           }
         }
@@ -182,7 +364,20 @@ void beginAlarm() {
   alarmStarted = millis(); alarmActive = true;
   muteUntil = alarmStarted + ALARM_MS + SETTLE_MS;
   digitalWrite(PIN_LED_RED, HIGH);
-  digitalWrite(PIN_BUZZER, LOW);
+  setBuzzerOutput(true);
+}
+void updateAlarm() {
+  if (!alarmActive) return;
+  // Ambil waktu setelah beginAlarm(), termasuk saat perintah t baru diterima.
+  const uint32_t elapsed = uint32_t(millis() - alarmStarted);
+  if (state.load() == FAULT || elapsed >= ALARM_MS) {
+    setBuzzerOutput(false);
+    digitalWrite(PIN_LED_RED, LOW);
+    alarmActive = false;
+    return;
+  }
+  const bool buzzerOn = (elapsed % BUZZER_PERIOD_MS) < BUZZER_ON_MS;
+  setBuzzerOutput(buzzerOn);
 }
 void setup() {
   // Set OFF before configuring output to reduce startup chirp.
@@ -190,14 +385,17 @@ void setup() {
   pinMode(PIN_LED_GREEN, OUTPUT); pinMode(PIN_LED_RED, OUTPUT);
   Serial.begin(115200);
   delay(300);
-  Serial.println("\nESP32 Acoustic Intruder | a arm, d disarm, c calibrate, t test alarm");
-  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-  sdOK = SD.begin(PIN_SD_CS, SPI, 4000000);
-  Serial.println(sdOK ? "SD OK" : "SD GAGAL: sistem lanjut, pencatatan SD tidak tersedia");
-  if (sdOK && !SD.exists("/events.csv")) {
-    File f = SD.open("/events.csv", FILE_WRITE);
-    if (f) { f.println("uptime_ms,event,state,armed,ratio,threshold"); f.close(); }
+  buzzerReady = ledcAttach(PIN_BUZZER, BUZZER_TONE_HZ, 8);
+  if (!buzzerReady) {
+    state = FAULT;
+    Serial.println("BUZZER PWM GAGAL. Cek board/core, lalu reset.");
+    return;
   }
+  ledcWrite(PIN_BUZZER, 255);
+  Serial.printf("Buzzer: nada %lu Hz, irama 2 bunyi/detik\n",
+                (unsigned long)BUZZER_TONE_HZ);
+  Serial.println("\nESP32 Acoustic Intruder | a arm, d disarm, c calibrate, t test alarm, l baca log SD, s init SD, e eject SD");
+  initSD();
   logSD("BOOT", 0);
   messages = xQueueCreate(32, sizeof(Message));
   if (!messages || !startADC()) {
@@ -208,9 +406,13 @@ void setup() {
   if (xTaskCreatePinnedToCore(acquisitionTask, "AcousticADC", 6144, nullptr, 2, nullptr, 1) != pdPASS) {
     state = FAULT; Serial.println("Gagal membuat task ADC"); return;
   }
+  acquisitionReady = true;
 #if ENABLE_BLYNK
-  WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Blynk.config(BLYNK_AUTH_TOKEN);
+  Serial.printf("Blynk aktif | template %s\n", BLYNK_TEMPLATE_ID);
 #endif
   Serial.println("Diamkan ruangan selama settling 1 s + kalibrasi 100 s. Setelah READY, tekan a.");
 }
@@ -218,21 +420,16 @@ void loop() {
   const uint32_t now = millis();
   if (Serial.available()) {
     switch (Serial.read()) {
+      case 's': initSD(); break;
+      case 'e': ejectSD(); break;
+      case 'l': startLogRead(); break;
       case 'a': setArmed(true); break;
       case 'd': setArmed(false); break;
-      case 'c': setArmed(false); recalibrate = true; Serial.println("Kalibrasi ulang diminta"); break;
-      case 't':
-        if (state.load() == READY) beginAlarm();
-        else Serial.println("Tunggu READY sebelum tes buzzer agar kalibrasi tidak tercemar.");
-        break;
+      case 'c': requestCalibration(); break;
+      case 't': requestAlarmTest(); break;
     }
   }
-  if (alarmActive && uint32_t(now - alarmStarted) >= ALARM_MS) {
-    digitalWrite(PIN_BUZZER, HIGH); digitalWrite(PIN_LED_RED, LOW); alarmActive = false;
-  }
-  if (state.load() == FAULT && alarmActive) {
-    digitalWrite(PIN_BUZZER, HIGH); digitalWrite(PIN_LED_RED, LOW); alarmActive = false;
-  }
+  updateAlarm();
   digitalWrite(PIN_LED_GREEN, state.load() == READY ? (armed.load() ? HIGH : LOW) : ((now / 300) % 2));
   Message m;
   while (messages && xQueueReceive(messages, &m, 0) == pdTRUE) {
@@ -253,26 +450,43 @@ void loop() {
       logSD("FAULT", 0);
     } else {
       latestRatio = m.ratio;
-      Serial.printf("%s arm=%d cal=%lu/%lu ratio=%.3f eta=%.3f clip=%lu rawMin=%lu rawMax=%lu rawMean=%lu lost=%lu\n",
+      if (!logReader) Serial.printf("%s arm=%d cal=%lu/%lu ratio=%.3f eta=%.3f clip=%lu rawMin=%lu rawMax=%lu rawMean=%lu lost=%lu\n",
           stateName(state.load()), armed.load(), (unsigned long)m.progress,
           (unsigned long)CALIBRATION_SECONDS, m.ratio, eta.load(),
           (unsigned long)m.clips, (unsigned long)m.rawMin, (unsigned long)m.rawMax,
           (unsigned long)m.rawMean, (unsigned long)lostMessages.load());
 #if ENABLE_BLYNK
       if (Blynk.connected()) {
-        Blynk.virtualWrite(V1, state.load() == READY ? 255 : 0);
-        Blynk.virtualWrite(V2, alarmActive ? 255 : 0);
         Blynk.virtualWrite(V3, latestRatio); Blynk.virtualWrite(V4, eta.load());
       }
 #endif
     }
   }
+  serviceLogRead();
 #if ENABLE_BLYNK
+  // Periksa transisi tiap 250 ms; hanya field berubah yang dikirim.
+  static uint32_t lastDashboard = 0;
+  if (uint32_t(millis() - lastDashboard) >= 250) {
+    lastDashboard = millis();
+    publishDashboard(false);
+  }
   if (WiFi.status() == WL_CONNECTED) {
     if (Blynk.connected()) Blynk.run();
     else if (uint32_t(now - lastReconnect) >= 10000) {
-      lastReconnect = now; Blynk.connect(100);
+      lastReconnect = now;
+      Serial.println("BLYNK: mencoba koneksi cloud...");
+      if (!Blynk.connect(1500)) {
+        Serial.println("BLYNK: koneksi belum berhasil, akan dicoba ulang");
+      }
     }
+  }
+  static uint32_t lastNetworkReport = 0;
+  if (!logReader && uint32_t(millis() - lastNetworkReport) >= 5000) {
+    lastNetworkReport = millis();
+    Serial.printf("NET: wifi=%s ip=%s blynk=%s\n",
+        WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED",
+        WiFi.localIP().toString().c_str(),
+        Blynk.connected() ? "ONLINE" : "OFFLINE");
   }
 #endif
   delay(1);
