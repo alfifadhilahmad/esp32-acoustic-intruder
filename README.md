@@ -1,5 +1,7 @@
 # ESP32 Acoustic Intruder
 
+[Berkas pengumpulan tugas besar Kelompok 1 Tempolong](pengumpulan/README.md)
+
 Adaptasi hardware paper ke ESP32-WROOM-32. Tidak membutuhkan Arduino Due atau ESP8266 tambahan.
 Versi awal: pembacaan mikrofon DMA, kalibrasi noise, deteksi STA/LTA, LED, buzzer, log kejadian SD, dan integrasi Blynk opsional.
 Belum merekam audio mentah ke SD dan belum mereplikasi analisis MATLAB / eksperimen paper.
