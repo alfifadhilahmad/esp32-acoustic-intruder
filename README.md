@@ -9,7 +9,7 @@ Detektor mendeteksi perubahan aktivitas akustik, bukan mengidentifikasi orang at
 
 ## File
 
-- [Kode program untuk lampiran Word](docs/Kode%20Program%20ESP32%20Acoustic%20Intruder.docx).
+- [Kode program untuk lampiran Word](pengumpulan/03%20Kode%20Program.docx).
 - `esp32-acoustic-intruder.ino`: setup hardware, ADC continuous, task sampling, state sistem, SD, alarm, Blynk.
 - `Config.h`: pin dan parameter deteksi.
 - `Detector.h`: penghilangan bias DC, energi, window STA/LTA berurutan, kalibrasi histogram.
